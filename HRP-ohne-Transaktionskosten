@@ -1,0 +1,111 @@
+# ==============================================================================
+# PROTOTYP: Hierarchical Risk Parity (HRP) vs. Markowitz auf SDAX-Werten
+# Zweck: Erster Machbarkeitstest (Proof of Concept) für das Promotions-Exposé
+# ==============================================================================
+
+# 1. PAKETE INSTALLIEREN UND LADEN ----------------------------------------------
+# Falls Pakete noch nicht installiert sind, werden sie automatisch heruntergeladen
+pakete <- c("tidyquant", "tidyverse", "HierPortfolios", "RiskPortfolios", "PerformanceAnalytics")
+neue_pakete <- pakete[!(pakete %in% installed.packages()[,"Package"])]
+if(length(neue_pakete)) install.packages(neue_pakete)
+
+library(tidyquant)            # Für den Abruf von Finanzdaten
+library(tidyverse)            # Für Datenbereinigung und Visualisierung
+library(HierPortfolios)       # Enthält den HRP-Algorithmus (López de Prado)
+library(RiskPortfolios)       # Für klassische Minimum-Varianz-Optimierung
+library(PerformanceAnalytics) # Für Sharpe Ratio, Drawdown und Backtesting
+
+# 2. TESTDATEN ABRUFEN (AUSWAHL AKTUELLER SDAX-TITEL) ---------------------------
+# Hinweis: Für die spätere Dissertation nutzen wir hier LSEG Datastream (ohne Survivorship Bias).
+# Für den Prototypen reichen 10 exemplarische SDAX-Ticker von Yahoo Finance.
+sdax_ticker <- c("BOSS.DE", "DEQ.DE", "DUE.DE", "EVD.DE", "FPE3.DE", 
+                 "GFT.DE", "HYQ.DE", "JEN.DE", "PAT.DE", "SOW.DE")
+
+# Tägliche Schlusskurse der letzten 5 Jahre abrufen
+kursdaten <- tq_get(sdax_ticker,
+                    get  = "stock.prices",
+                    from = "2021-01-01",
+                    to   = "2026-01-01")
+
+# Tägliche diskrete Renditen berechnen und in eine Matrix (xts-Format) umwandeln
+renditen_df <- kursdaten %>%
+  group_by(symbol) %>%
+  tq_transmute(select     = adjusted, 
+               mutate_fun = periodReturn, 
+               period     = "daily", 
+               col_rename = "ret") %>%
+  pivot_wider(names_from = symbol, values_from = ret) %>%
+  drop_na() # Entfernt Tage, an denen einzelne Aktien nicht gehandelt wurden
+
+# Umwandlung in ein Zeitreihenobjekt (xts) für PerformanceAnalytics
+renditen_xts <- xts(renditen_df[,-1], order.by = renditen_df$date)
+
+# 3. ROLLIERENDES BACKTESTING SETUP --------------------------------------------
+# Wir schätzen die Parameter auf den letzten 252 Handelstagen (1 Börsenjahr)
+# und schichten das Portfolio jeden Monat (ca. alle 21 Handelstage) neu um.
+fenster_laenge <- 252
+rebalance_tage <- endpoints(renditen_xts, on = "months")
+rebalance_tage <- rebalance_tage[rebalance_tage > fenster_laenge]
+
+# Matrizen zum Speichern der Portfoliogewichte vorbereiten
+n_assets <- ncol(renditen_xts)
+gewichte_hrp <- matrix(NA, nrow = length(rebalance_tage), ncol = n_assets)
+gewichte_mvp <- matrix(NA, nrow = length(rebalance_tage), ncol = n_assets)
+gewichte_ew  <- matrix(1/n_assets, nrow = length(rebalance_tage), ncol = n_assets) # 1/N Benchmark
+
+colnames(gewichte_hrp) <- colnames(renditen_xts)
+colnames(gewichte_mvp) <- colnames(renditen_xts)
+colnames(gewichte_ew)  <- colnames(renditen_xts)
+
+# 4. OPTIMIERUNG DURCHLAUFEN (ROLLIERENDES FENSTER) ----------------------------
+for (i in seq_along(rebalance_tage)) {
+  ende_idx  <- rebalance_tage[i]
+  start_idx <- ende_idx - fenster_laenge + 1
+  
+  # Trainingsdaten für das aktuelle Zeitfenster ausschneiden
+  fenster_daten <- as.matrix(renditen_xts[start_idx:ende_idx, ])
+  
+  # Modell A: Hierarchical Risk Parity (HRP) nach López de Prado
+  # Nutzt Kovarianzmatrix und hierarchisches Clustering
+  cov_mat <- cov(fenster_daten)
+  gewichte_hrp[i, ] <- HRP(cov_mat)
+  
+  # Modell B: Klassisches Minimum-Varianz-Portfolio (Markowitz ohne Short-Selling)
+  gewichte_mvp[i, ] <- optimalPortfolio(Sigma = cov_mat, 
+                                        control = list(type = "minvol", constraint = "lo"))
+}
+
+# Gewichte in xts-Objekte mit den Rebalancing-Daten umwandeln
+daten_rebal <- index(renditen_xts)[rebalance_tage]
+w_hrp_xts <- xts(gewichte_hrp, order.by = daten_rebal)
+w_mvp_xts <- xts(gewichte_mvp, order.by = daten_rebal)
+w_ew_xts  <- xts(gewichte_ew,  order.by = daten_rebal)
+
+# 5. PORTFOLIORENDITEN UND TURNOVER BERECHNEN ----------------------------------
+# Out-of-Sample Renditen berechnen (ohne Transaktionskosten)
+ret_hrp <- Return.portfolio(renditen_xts, weights = w_hrp_xts)
+ret_mvp <- Return.portfolio(renditen_xts, weights = w_mvp_xts)
+ret_ew  <- Return.portfolio(renditen_xts, weights = w_ew_xts)
+
+# Alle Strategien in einer Tabelle zusammenführen
+alle_renditen <- merge(ret_hrp, ret_mvp, ret_ew)
+colnames(alle_renditen) <- c("HRP (Machine Learning)", "Markowitz (MinVol)", "Gleichgewichtet (1/N)")
+
+# Durchschnittlichen monatlichen Turnover berechnen (Maß für Umschichtungshäufigkeit)
+calc_turnover <- function(w_matrix) {
+  mean(rowSums(abs(diff(w_matrix)), na.rm = TRUE))
+}
+
+cat("\n--- DURCHSCHNITTLICHER MONATLICHER TURNOVER (UMSCHICHTUNG) ---\n")
+cat("HRP Turnover:      ", round(calc_turnover(gewichte_hrp) * 100, 2), "%\n")
+cat("Markowitz Turnover:", round(calc_turnover(gewichte_mvp) * 100, 2), "%\n")
+
+# 6. ERGEBNISSE VISUALISIEREN UND KENNZAHELN AUSGEBEN -------------------------
+# Grafischer Vergleich der kumulierten Wertentwicklung und Drawdowns
+charts.PerformanceSummary(alle_renditen, 
+                          main = "SDAX Prototyp: HRP vs. Markowitz (vor Transaktionskosten)",
+                          colorset = c("#1b9e77", "#d95f02", "#7570b3"),
+                          lwd = 2)
+
+# Kennzahlentabelle in der Konsole ausgeben (Rendite, Volatilität, Sharpe Ratio)
+table.AnnualizedReturns(alle_renditen, Rf = 0.02/252)
