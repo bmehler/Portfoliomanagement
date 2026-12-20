@@ -1,0 +1,135 @@
+# ==============================================================================
+# PROTOTYP 2.0: HRP vs. Markowitz auf SDAX-Werten INKL. TRANSAKTIONSKOSTEN
+# Fokus: Einfluss von Illiquidität (Bid-Ask-Spreads) auf die Netto-Performance
+# ==============================================================================
+
+# 1. PAKETE LADEN --------------------------------------------------------------
+pakete <- c("tidyquant", "tidyverse", "HierPortfolios", "RiskPortfolios", "PerformanceAnalytics")
+neue_pakete <- pakete[!(pakete %in% installed.packages()[,"Package"])]
+if(length(neue_pakete)) install.packages(neue_pakete)
+
+library(tidyquant)
+library(tidyverse)
+library(HierPortfolios)
+library(RiskPortfolios)
+library(PerformanceAnalytics)
+
+# 2. TESTDATEN ABRUFEN ---------------------------------------------------------
+sdax_ticker <- c("BOSS.DE", "DEQ.DE", "DUE.DE", "EVD.DE", "FPE3.DE", 
+                 "GFT.DE", "HYQ.DE", "JEN.DE", "PAT.DE", "AFX.DE")
+
+kursdaten <- tq_get(sdax_ticker,
+                    get  = "stock.prices",
+                    from = "2021-01-01",
+                    to   = "2026-01-01")
+
+renditen_df <- kursdaten %>%
+  group_by(symbol) %>%
+  tq_transmute(select     = adjusted, 
+               mutate_fun = periodReturn, 
+               period     = "daily", 
+               col_rename = "ret") %>%
+  pivot_wider(names_from = symbol, values_from = ret) %>%
+  drop_na()
+
+renditen_xts <- xts(renditen_df[,-1], order.by = renditen_df$date)
+
+# 3. ROLLIERENDES BACKTESTING SETUP --------------------------------------------
+fenster_laenge <- 252
+rebalance_tage <- endpoints(renditen_xts, on = "months")
+rebalance_tage <- rebalance_tage[rebalance_tage > fenster_laenge]
+
+n_assets <- ncol(renditen_xts)
+gewichte_hrp <- matrix(NA, nrow = length(rebalance_tage), ncol = n_assets)
+gewichte_mvp <- matrix(NA, nrow = length(rebalance_tage), ncol = n_assets)
+gewichte_ew  <- matrix(1/n_assets, nrow = length(rebalance_tage), ncol = n_assets)
+
+colnames(gewichte_hrp) <- colnames(renditen_xts)
+colnames(gewichte_mvp) <- colnames(renditen_xts)
+colnames(gewichte_ew)  <- colnames(renditen_xts)
+
+# 4. OPTIMIERUNG DURCHLAUFEN ---------------------------------------------------
+for (i in seq_along(rebalance_tage)) {
+  ende_idx  <- rebalance_tage[i]
+  start_idx <- ende_idx - fenster_laenge + 1
+  fenster_daten <- as.matrix(renditen_xts[start_idx:ende_idx, ])
+  cov_mat <- cov(fenster_daten)
+  
+  # Modell A: Hierarchical Risk Parity (HRP)
+  gewichte_hrp[i, ] <- HRP(cov_mat)
+  
+  # Modell B: Klassisches Minimum-Varianz-Portfolio (Markowitz)
+  gewichte_mvp[i, ] <- optimalPortfolio(Sigma = cov_mat, 
+                                        control = list(type = "minvol", constraint = "lo"))
+}
+
+daten_rebal <- index(renditen_xts)[rebalance_tage]
+w_hrp_xts <- xts(gewichte_hrp, order.by = daten_rebal)
+w_mvp_xts <- xts(gewichte_mvp, order.by = daten_rebal)
+w_ew_xts  <- xts(gewichte_ew,  order.by = daten_rebal)
+
+# 5. FUNKTION FÜR NETTO-RENDITEN INKL. TRANSAKTIONSKOSTEN & DRIFT --------------
+# cost_bps: Transaktionskosten in Basispunkten pro gehandeltem Euro (z.B. 50 = 0.50%)
+calc_net_returns <- function(R_xts, W_xts, cost_bps = 50) {
+  # Brutto-Backtest inklusive täglicher Gewichtsdrift (verbose = TRUE)
+  bt <- Return.portfolio(R_xts, weights = W_xts, verbose = TRUE)
+  
+  # Gewichte am Ende des Tages (vor Rebalancing) vs. Anfang des Folgetages (nach Rebalancing)
+  bop_w <- bt$BOP.Weight # Beginning of Period Weights
+  eop_w <- bt$EOP.Weight # End of Period Weights
+  
+  # Tägliches Umschichtungsvolumen (Turnover) berechnen
+  # Am ersten Tag wird das gesamte Portfolio initial aufgebaut (Summe = 1)
+  turnover <- xts(rowSums(abs(coredata(bop_w) - coredata(lag(eop_w, 1))), na.rm = TRUE),
+                  order.by = index(bop_w))
+  turnover[1] <- sum(abs(coredata(bop_w[1, ])))
+  
+  # Kosten berechnen: Turnover * Kostensatz (in Dezimal)
+  kosten_satz <- cost_bps / 10000
+  taegliche_kosten <- turnover * kosten_satz
+  
+  # Netto-Rendite = Brutto-Rendite minus Transaktionskosten
+  netto_ret <- bt$returns - taegliche_kosten
+  return(list(netto = netto_ret, brutto = bt$returns, avg_annual_turnover = mean(turnover) * 252))
+}
+
+# 6. SZENARIEN SIMULIEREN (50 BPS NORMAL vs. 150 BPS STRESS) -------------------
+# Szenario 1: Realistische SDAX-Kosten im Normalbetrieb (50 Basispunkte / 0.50%)
+res_hrp_50 <- calc_net_returns(renditen_xts, w_hrp_xts, cost_bps = 50)
+res_mvp_50 <- calc_net_returns(renditen_xts, w_mvp_xts, cost_bps = 50)
+res_ew_50  <- calc_net_returns(renditen_xts, w_ew_xts,  cost_bps = 50)
+
+# Szenario 2: Liquiditätsengpass / Krisen-Spreads im SDAX (150 Basispunkte / 1.50%)
+res_hrp_150 <- calc_net_returns(renditen_xts, w_hrp_xts, cost_bps = 150)
+res_mvp_150 <- calc_net_returns(renditen_xts, w_mvp_xts, cost_bps = 150)
+
+# 7. ERGEBNISSE VERGLEICHEN & VISUALISIEREN ------------------------------------
+vergleich_50bps <- merge(res_hrp_50$brutto, res_hrp_50$netto, 
+                         res_mvp_50$brutto, res_mvp_50$netto, 
+                         res_ew_50$netto)
+colnames(vergleich_50bps) <- c("HRP_Brutto", "HRP_Netto_50bps", 
+                               "Markowitz_Brutto", "Markowitz_Netto_50bps", 
+                               "1_N_Netto_50bps")
+
+cat("\n======================================================================\n")
+cat("ANNUALISIERTER TURNOVER (inkl. Gewichtsdrift):\n")
+cat("HRP Turnover p.a.:      ", round(res_hrp_50$avg_annual_turnover * 100, 1), "%\n")
+cat("Markowitz Turnover p.a.:", round(res_mvp_50$avg_annual_turnover * 100, 1), "%\n")
+cat("1/N Turnover p.a.:      ", round(res_ew_50$avg_annual_turnover * 100, 1), "%\n")
+cat("======================================================================\n\n")
+
+cat("PERFORMANCE-VERGLEICH BEI 50 BPS (0,50 %) TRANSAKTIONSKOSTEN:\n")
+print(table.AnnualizedReturns(vergleich_50bps, Rf = 0.02/252))
+
+# Stress-Szenario (150 bps) Vergleich
+vergleich_stress <- merge(res_hrp_150$netto, res_mvp_150$netto)
+colnames(vergleich_stress) <- c("HRP_Stress_150bps", "Markowitz_Stress_150bps")
+
+cat("\nSTRESS-TEST BEI 150 BPS (1,50 %) ILLIQUIDITÄTSKOSTEN:\n")
+print(table.AnnualizedReturns(vergleich_stress, Rf = 0.02/252))
+
+# Grafischer Vergleich der Netto-Wertentwicklung (50 bps)
+charts.PerformanceSummary(vergleich_50bps[, c("HRP_Netto_50bps", "Markowitz_Netto_50bps", "1_N_Netto_50bps")], 
+                          main = "SDAX Netto-Performance nach 0,50% Transaktionskosten",
+                          colorset = c("#1b9e77", "#d95f02", "#7570b3"),
+                          lwd = 2)
